@@ -13,7 +13,6 @@ function normalizeText(value: unknown): string | null {
   if (typeof value !== "string") return null;
 
   const result = value.trim();
-
   return result.length > 0 ? result : null;
 }
 
@@ -51,10 +50,7 @@ function validatePrice(value: unknown): number | null {
         ? Number(value)
         : NaN;
 
-  if (
-    !Number.isSafeInteger(price) ||
-    price <= 0
-  ) {
+  if (!Number.isSafeInteger(price) || price <= 0) {
     return null;
   }
 
@@ -96,9 +92,6 @@ export async function GET() {
 
     const result = fields.map((field) => ({
       ...field,
-
-      // Fasilitas dikirim sebagai array agar
-      // mudah ditampilkan di halaman awal.
       facilities: field.facilities
         ? field.facilities
             .split(/[,;\n]/)
@@ -143,7 +136,6 @@ export async function POST(req: Request) {
       body.durationMinutes
     );
 
-    // Validasi nama.
     if (!name) {
       return NextResponse.json(
         { error: "Nama lapangan wajib diisi." },
@@ -151,18 +143,13 @@ export async function POST(req: Request) {
       );
     }
 
-    // Validasi harga.
     if (price === null) {
       return NextResponse.json(
-        {
-          error:
-            "Harga lapangan harus berupa angka positif yang valid.",
-        },
+        { error: "Harga lapangan harus berupa angka positif yang valid." },
         { status: 400 }
       );
     }
 
-    // Jika durasi diisi, harus valid.
     if (
       body.durationMinutes !== null &&
       body.durationMinutes !== undefined &&
@@ -171,24 +158,20 @@ export async function POST(req: Request) {
     ) {
       return NextResponse.json(
         {
-          error:
-            "Durasi harus berupa angka antara 1 sampai 1440 menit.",
+          error: "Durasi harus berupa angka antara 1 sampai 1440 menit.",
         },
         { status: 400 }
       );
     }
 
-    // Gambar bersifat opsional.
     const image = normalizeText(body.image);
 
-    // Buat data lapangan.
     const field = await prisma.field.create({
       data: {
         name,
         location,
         price,
         image,
-
         type,
         description,
         facilities,
@@ -215,23 +198,18 @@ export async function POST(req: Request) {
   } catch (error) {
     console.error("POST /api/fields error:", error);
 
-    // Nama lapangan harus unik.
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2002"
     ) {
       return NextResponse.json(
-        {
-          error: "Nama lapangan tersebut sudah digunakan.",
-        },
+        { error: "Nama lapangan tersebut sudah digunakan." },
         { status: 409 }
       );
     }
 
     return NextResponse.json(
-      {
-        error: "Gagal menambahkan lapangan.",
-      },
+      { error: "Gagal menambahkan lapangan." },
       { status: 500 }
     );
   }
@@ -243,7 +221,6 @@ export async function POST(req: Request) {
 export async function PUT(req: Request) {
   try {
     const body = await req.json();
-
     const id = normalizeText(body.id);
 
     if (!id) {
@@ -309,15 +286,11 @@ export async function PUT(req: Request) {
     }
 
     if (body.facilities !== undefined) {
-      data.facilities = normalizeFacilities(
-        body.facilities
-      );
+      data.facilities = normalizeFacilities(body.facilities);
     }
 
     if (body.durationMinutes !== undefined) {
-      const duration = validateDuration(
-        body.durationMinutes
-      );
+      const duration = validateDuration(body.durationMinutes);
 
       if (
         body.durationMinutes !== null &&
@@ -362,17 +335,13 @@ export async function PUT(req: Request) {
       error.code === "P2002"
     ) {
       return NextResponse.json(
-        {
-          error: "Nama lapangan tersebut sudah digunakan.",
-        },
+        { error: "Nama lapangan tersebut sudah digunakan." },
         { status: 409 }
       );
     }
 
     return NextResponse.json(
-      {
-        error: "Gagal memperbarui data lapangan.",
-      },
+      { error: "Gagal memperbarui data lapangan." },
       { status: 500 }
     );
   }
@@ -411,7 +380,6 @@ export async function DELETE(req: Request) {
       );
     }
 
-    // Jangan hapus lapangan yang sudah memiliki riwayat booking.
     if (existingField._count.bookings > 0) {
       return NextResponse.json(
         {
@@ -437,9 +405,7 @@ export async function DELETE(req: Request) {
     console.error("DELETE /api/fields error:", error);
 
     return NextResponse.json(
-      {
-        error: "Gagal menghapus lapangan.",
-      },
+      { error: "Gagal menghapus lapangan." },
       { status: 500 }
     );
   }
