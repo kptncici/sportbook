@@ -1,181 +1,327 @@
-import { prisma } from "@/lib/prisma";
+
 import { NextResponse } from "next/server";
-import PDFDocument from "pdfkit";
-import QRCode from "qrcode";
-import { sendMail } from "@/lib/mailer";
-import fs from "fs";
-import path from "path";
+import { createHash, timingSafeEqual } from "crypto";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 
 export const runtime = "nodejs";
 
+type MidtransNotification = {
+  order_id?: string;
+  status_code?: string;
+  gross_amount?: string;
+  signature_key?: string;
+  transaction_status?: string;
+  fraud_status?: string;
+  payment_type?: string;
+  transaction_id?: string;
+  transaction_time?: string;
+  settlement_time?: string;
+  [key: string]: unknown;
+};
+
+function verifySignature(body: MidtransNotification, serverKey: string) {
+  const { order_id, status_code, gross_amount, signature_key } = body;
+
+  if (
+    !order_id ||
+    !status_code ||
+    !gross_amount ||
+    !signature_key
+  ) {
+    return false;
+  }
+
+  const expected = createHash("sha512")
+    .update(`${order_id}${status_code}${gross_amount}${serverKey}`)
+    .digest("hex");
+
+  const actualBuffer = Buffer.from(signature_key, "hex");
+  const expectedBuffer = Buffer.from(expected, "hex");
+
+  return (
+    actualBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(actualBuffer, expectedBuffer)
+  );
+}
+
+function isSuccessful(status: string, fraudStatus?: string) {
+  return (
+    status === "settlement" ||
+    (status === "capture" && fraudStatus === "accept")
+  );
+}
+
+function paymentTypeFromOrderId(orderId: string): "DP" | "FULL" | null {
+  if (orderId.includes("-DP-")) return "DP";
+  if (orderId.includes("-FULL-")) return "FULL";
+  return null;
+}
+
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
-    const { order_id, transaction_status, payment_type, gross_amount } = body;
+    const body = (await req.json()) as MidtransNotification;
 
-    if (!order_id) {
-      return NextResponse.json({ error: "Missing order_id" }, { status: 400 });
+    const {
+      order_id,
+      transaction_status,
+      fraud_status,
+      payment_type,
+    } = body;
+
+    if (!order_id || !transaction_status) {
+      return NextResponse.json(
+        { error: "Notifikasi Midtrans tidak lengkap." },
+        { status: 400 }
+      );
     }
 
-    console.log("📩 Midtrans Webhook:", body);
+    const serverKey = process.env.MIDTRANS_SERVER_KEY;
 
-    /* ============================================================
-        1️⃣  UPDATE / SAVE TRANSACTION
-    ============================================================ */
-    const tx = await prisma.transaction.upsert({
+    if (!serverKey) {
+      console.error("MIDTRANS_SERVER_KEY belum dikonfigurasi.");
+      return NextResponse.json(
+        { error: "Konfigurasi pembayaran belum lengkap." },
+        { status: 500 }
+      );
+    }
+
+    if (!verifySignature(body, serverKey)) {
+      console.error("Signature Midtrans tidak valid:", order_id);
+      return NextResponse.json(
+        { error: "Signature tidak valid." },
+        { status: 401 }
+      );
+    }
+
+    const transaction = await prisma.transaction.findUnique({
       where: { orderId: order_id },
-      update: {
-        status: transaction_status,
-        paymentType: payment_type,
-        grossAmount: parseInt(gross_amount || "0"),
-        raw: body,
-      },
-      create: {
-        orderId: order_id,
-        status: transaction_status,
-        paymentType: payment_type,
-        grossAmount: parseInt(gross_amount || "0"),
-        raw: body,
-      },
     });
 
-    /* ============================================================
-        2️⃣  CARI BOOKING BERDASARKAN transactionId
-    ============================================================ */
-    let booking = await prisma.booking.findFirst({
-      where: { transactionId: tx.id },
-      include: { user: true, field: true },
-    });
-
-    // JIKA booking NULL → fallback by orderId
-    if (!booking) {
-      booking = await prisma.booking.findFirst({
-        where: {
-          id: order_id.replace("SPORTBOOK-", "").split("-")[0], // ekstrak id booking
-        },
-        include: { user: true, field: true },
-      });
+    if (!transaction || !transaction.bookingId) {
+      console.error("Transaksi SportBook tidak ditemukan:", order_id);
+      return NextResponse.json(
+        { error: "Transaksi SportBook tidak ditemukan." },
+        { status: 404 }
+      );
     }
 
-    if (!booking) {
-      console.log("⚠️ Booking tidak ditemukan untuk orderId:", order_id);
-      return NextResponse.json({ success: true });
-    }
+    const bookingId = transaction.bookingId;
+    const paymentPurpose =
+      paymentTypeFromOrderId(order_id) ??
+      ((transaction.raw as Record<string, unknown> | null)
+        ?.paymentPurpose === "DP"
+        ? "DP"
+        : "FULL");
 
-    /* ============================================================
-        3️⃣ UPDATE STATUS BOOKING
-    ============================================================ */
-    if (["settlement", "capture"].includes(transaction_status)) {
-      await prisma.booking.update({
-        where: { id: booking.id },
-        data: { status: "PAID" },
-      });
-
-      console.log("💰 Pembayaran sukses → update booking menjadi PAID");
-    }
-
-    if (["cancel", "expire", "deny"].includes(transaction_status)) {
-      await prisma.booking.update({
-        where: { id: booking.id },
-        data: { status: "CANCELED" },
-      });
-
-      return NextResponse.json({ success: true });
-    }
-
-    // Kalau bukan pembayaran sukses, tidak perlu kirim e-ticket
-    if (!["settlement", "capture"].includes(transaction_status)) {
-      return NextResponse.json({ success: true });
-    }
-
-    /* ============================================================
-        4️⃣ GENERATE E-TICKET PDF
-    ============================================================ */
-
-    const qrBase64 = await QRCode.toDataURL(booking.id);
-    const qrBuffer = Buffer.from(qrBase64.split(",")[1], "base64");
-
-    const doc = new PDFDocument({ size: "A5", margin: 40 });
-    const buffers: Buffer[] = [];
-
-    doc.on("data", (chunk) => buffers.push(chunk));
-
-    // load font aman
-    try {
-      const fontPaths = [
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        path.join(process.cwd(), "public", "fonts", "Roboto-Regular.ttf"),
-      ];
-      const foundFont = fontPaths.find((f) => fs.existsSync(f));
-
-      if (foundFont) {
-        doc.registerFont("SafeFont", foundFont);
-        doc.font("SafeFont");
-      } else {
-        doc.font("Times-Roman");
-      }
-    } catch {
-      doc.font("Times-Roman");
-    }
-
-    // header
-    doc
-      .rect(0, 0, doc.page.width, 60)
-      .fill("#1e3a8a")
-      .fillColor("white")
-      .fontSize(20)
-      .text("SPORTBOOK E-TICKET", 40, 20);
-
-    // QR
-    doc.image(qrBuffer, 150, 100, { width: 100 });
-
-    // info booking
-    const info: [string, string][] = [
-      ["Nama", booking.user?.name ?? booking.user?.email ?? "-"],
-      ["Lapangan", booking.field?.name ?? "-"],
-      ["Tanggal", booking.date.toISOString().slice(0, 10)],
-      ["Waktu", `${booking.timeStart} - ${booking.timeEnd}`],
-      ["Harga", `Rp ${booking.field?.price.toLocaleString("id-ID")}`],
-      ["Status", "✔ Sudah Dibayar"],
-    ];
-
-    let y = 220;
-    for (const [label, value] of info) {
-      doc.fillColor("#111").fontSize(12).text(`${label}:`, 40, y);
-      doc.fillColor("#2563eb").text(value, 140, y);
-      y += 22;
-    }
-
-    doc.end();
-
-    const pdfBuffer = await new Promise<Buffer>((resolve) =>
-      doc.on("end", () => resolve(Buffer.concat(buffers)))
+    const successful = isSuccessful(
+      transaction_status,
+      fraud_status
     );
 
-    /* ============================================================
-        5️⃣ KIRIM E-TICKET VIA EMAIL
-    ============================================================ */
-    await sendMail({
-      to: booking.user.email,
-      subject: "E-Ticket SportBook — Pembayaran Berhasil",
-      html: `
-        <h3>Halo ${booking.user.name ?? booking.user.email},</h3>
-        <p>Pembayaran Anda telah <b style="color:green">BERHASIL</b>.</p>
-        <p>Terlampir e-ticket Anda. Tunjukkan QR saat check-in.</p>
-      `,
-      attachments: [
-        {
-          filename: `E-Ticket-${booking.id}.pdf`,
-          content: pdfBuffer,
-          contentType: "application/pdf",
+    const failedStatuses = ["deny", "cancel", "expire"];
+
+    // Tolak perubahan dari status final ke status yang lebih lama.
+    // Refund/chargeback memerlukan penanganan terpisah.
+    const existingStatus = transaction.status.toLowerCase();
+
+    if (
+      ["settlement", "capture"].includes(existingStatus) &&
+      ["pending", "deny", "cancel", "expire"].includes(
+        transaction_status
+      )
+    ) {
+      console.warn("Notifikasi lama diabaikan:", {
+        order_id,
+        existingStatus,
+        transaction_status,
+      });
+
+      return NextResponse.json({ success: true, ignored: true });
+    }
+
+    if (
+      ["deny", "cancel", "expire"].includes(existingStatus) &&
+      transaction_status === "pending"
+    ) {
+      return NextResponse.json({ success: true, ignored: true });
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const currentTransaction = await tx.transaction.findUnique({
+        where: { orderId: order_id },
+      });
+
+      if (!currentTransaction || currentTransaction.bookingId !== bookingId) {
+        throw new Error("Transaksi berubah atau tidak cocok.");
+      }
+
+      const currentStatus = currentTransaction.status.toLowerCase();
+
+      // Jangan menurunkan status transaksi yang sudah berhasil.
+      const alreadySuccessful = ["settlement", "capture"].includes(
+        currentStatus
+      );
+
+      if (
+        alreadySuccessful &&
+        !successful
+      ) {
+        const currentBooking = await tx.booking.findUnique({
+          where: { id: bookingId },
+        });
+
+        return {
+          paymentStatus: currentBooking?.paymentStatus ?? "UNPAID",
+          paidAmount: currentBooking?.paidAmount ?? 0,
+          remainingAmount: Math.max(
+            0,
+            (currentBooking?.totalAmount ?? 0) -
+              (currentBooking?.paidAmount ?? 0)
+          ),
+          ignored: true,
+        };
+      }
+
+      // Simpan status notifikasi. Gross amount tetap berasal dari
+      // transaksi lokal yang dibuat server, bukan dari request callback.
+      await tx.transaction.update({
+        where: { orderId: order_id },
+        data: {
+          status: transaction_status,
+          paymentType:
+            typeof payment_type === "string"
+              ? payment_type
+              : currentTransaction.paymentType,
+          raw: {
+            ...(currentTransaction.raw as Record<string, unknown> ?? {}),
+            lastNotification: body as Prisma.InputJsonValue,
+            paymentPurpose,
+            fraudStatus: fraud_status ?? null,
+          } as Prisma.InputJsonValue,
         },
-      ],
+      });
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        include: { field: true },
+      });
+
+      if (!booking) {
+        throw new Error("Booking tidak ditemukan.");
+      }
+
+      // Jumlahkan transaksi sukses yang unik berdasarkan orderId.
+      const successfulTransactions = await tx.transaction.findMany({
+        where: {
+          bookingId,
+          status: { in: ["settlement", "capture"] },
+        },
+        select: {
+          orderId: true,
+          status: true,
+          grossAmount: true,
+          raw: true,
+        },
+      });
+
+      const validSuccessfulTransactions = successfulTransactions.filter(
+        (item) => {
+          const raw = item.raw as Record<string, unknown> | null;
+          const purpose =
+            paymentTypeFromOrderId(item.orderId) ??
+            (raw?.paymentPurpose === "DP" ? "DP" : "FULL");
+
+          // Hanya pembayaran DP dan FULL SportBook.
+          return purpose === "DP" || purpose === "FULL";
+        }
+      );
+
+      const paidAmount = validSuccessfulTransactions.reduce(
+        (sum, item) => sum + (item.grossAmount ?? 0),
+        0
+      );
+
+      const totalAmount =
+        booking.totalAmount ?? booking.field.price;
+
+      if (paidAmount > totalAmount) {
+        throw new Error(
+          `Total transaksi sukses (${paidAmount}) melebihi tagihan (${totalAmount}).`
+        );
+      }
+
+      const fullyPaid =
+        totalAmount > 0 && paidAmount >= totalAmount;
+
+      const pendingTransactions = await tx.transaction.findMany({
+        where: {
+          bookingId,
+          status: "pending",
+        },
+        select: { orderId: true },
+      });
+
+      const otherPending = pendingTransactions.find(
+        (item) => item.orderId !== order_id
+      );
+
+      let paymentStatus: string;
+
+      if (fullyPaid) {
+        paymentStatus = "PAID";
+      } else if (paidAmount > 0) {
+        paymentStatus = "DP_PAID";
+      } else if (otherPending) {
+        paymentStatus =
+          paymentTypeFromOrderId(otherPending.orderId) === "DP"
+            ? "DP_PENDING"
+            : "FULL_PENDING";
+      } else if (
+        transaction_status === "pending" &&
+        !failedStatuses.includes(transaction_status)
+      ) {
+        paymentStatus =
+          paymentPurpose === "DP" ? "DP_PENDING" : "FULL_PENDING";
+      } else {
+        paymentStatus = "UNPAID";
+      }
+
+      await tx.booking.update({
+        where: { id: bookingId },
+        data: {
+          paidAmount,
+          paymentStatus,
+          ...(fullyPaid ? { status: "PAID" } : {}),
+        },
+      });
+
+      return {
+        paymentStatus,
+        paidAmount,
+        remainingAmount: totalAmount - paidAmount,
+        ignored: false,
+      };
     });
 
-    return NextResponse.json({ success: true });
+    console.log("Webhook SportBook diproses:", {
+      order_id,
+      transaction_status,
+      paymentStatus: result.paymentStatus,
+      paidAmount: result.paidAmount,
+      remainingAmount: result.remainingAmount,
+    });
+
+    return NextResponse.json({
+      success: true,
+      ...result,
+    });
   } catch (error) {
-    console.error("❌ Midtrans Webhook error:", error);
-    return NextResponse.json({ error: "Webhook error" }, { status: 500 });
+    console.error("Error webhook Midtrans SportBook:", error);
+
+    return NextResponse.json(
+      { error: "Gagal memproses notifikasi pembayaran." },
+      { status: 500 }
+    );
   }
 }

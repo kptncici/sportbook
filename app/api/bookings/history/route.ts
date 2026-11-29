@@ -1,54 +1,230 @@
+
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/app/api/auth/[...nextauth]/route";
+import { Prisma } from "@prisma/client";
 
+export const runtime = "nodejs";
+
+// =========================================================
+// HELPER: Validasi tanggal YYYY-MM-DD
+// =========================================================
+function parseDate(value: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== value
+  ) {
+    return null;
+  }
+
+  return date;
+}
+
+// =========================================================
+// GET: Riwayat booking pengguna
 // GET /api/bookings/history
+// =========================================================
 export async function GET(req: Request) {
   try {
+    // 1. Pastikan pengguna sudah login.
     const session = await getServerSession(authOptions);
 
-    if (!session?.user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Silakan login terlebih dahulu." },
+        { status: 401 }
+      );
     }
 
-    const url = new URL(req.url);
-    const search = url.searchParams.get("search") ?? "";
-    const status = url.searchParams.get("status") ?? "";
-    const from = url.searchParams.get("from") ?? "";
-    const to = url.searchParams.get("to") ?? "";
+    // 2. Ambil parameter filter.
+    const { searchParams } = new URL(req.url);
 
-    const where: any = {
-      userId: session.user.id, // ✅ hanya tampilkan data milik user ini
+    const search =
+      searchParams.get("search")?.trim() ?? "";
+
+    const status =
+      searchParams.get("status")?.trim().toUpperCase() ?? "";
+
+    const from =
+      searchParams.get("from")?.trim() ?? "";
+
+    const to =
+      searchParams.get("to")?.trim() ?? "";
+
+    // 3. Validasi status.
+    const allowedStatuses = [
+      "PENDING",
+      "APPROVED",
+      "REJECTED",
+      "CANCELED",
+      "PAID",
+    ];
+
+    if (status && !allowedStatuses.includes(status)) {
+      return NextResponse.json(
+        { error: "Filter status booking tidak valid." },
+        { status: 400 }
+      );
+    }
+
+    // 4. Filter berdasarkan pengguna login.
+    const where: Prisma.BookingWhereInput = {
+      userId: session.user.id,
     };
 
     if (status) {
-      where.status = status;
+      where.status = status as Prisma.BookingWhereInput["status"];
     }
 
+    // 5. Filter tanggal.
     if (from || to) {
-      where.date = {};
-      if (from) where.date.gte = new Date(from + "T00:00:00");
-      if (to) where.date.lte = new Date(to + "T23:59:59");
+      const dateFilter: Prisma.DateTimeFilter = {};
+
+      if (from) {
+        const startDate = parseDate(from);
+
+        if (!startDate) {
+          return NextResponse.json(
+            { error: "Format tanggal awal tidak valid." },
+            { status: 400 }
+          );
+        }
+
+        dateFilter.gte = startDate;
+      }
+
+      if (to) {
+        const endDate = parseDate(to);
+
+        if (!endDate) {
+          return NextResponse.json(
+            { error: "Format tanggal akhir tidak valid." },
+            { status: 400 }
+          );
+        }
+
+        // Batas akhir hari berikutnya secara eksklusif.
+        const nextDay = new Date(endDate);
+        nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+
+        dateFilter.lt = nextDay;
+      }
+
+      if (
+        dateFilter.gte &&
+        dateFilter.lt &&
+        dateFilter.gte >= dateFilter.lt
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Tanggal awal tidak boleh melewati tanggal akhir.",
+          },
+          { status: 400 }
+        );
+      }
+
+      where.date = dateFilter;
     }
 
+    // 6. Pencarian nama lapangan.
     if (search) {
-      where.OR = [
-        { field: { name: { contains: search, mode: "insensitive" } } },
-      ];
+      where.field = {
+        is: {
+          name: {
+            contains: search,
+            mode: "insensitive",
+          },
+        },
+      };
     }
 
-    const data = await prisma.booking.findMany({
+    // 7. Ambil data booking beserta lapangan dan transaksi.
+    const bookings = await prisma.booking.findMany({
       where,
       include: {
-        field: true,
+        field: {
+          select: {
+            id: true,
+            name: true,
+            location: true,
+            price: true,
+            image: true,
+          },
+        },
+
+        transactions: {
+          select: {
+            id: true,
+            orderId: true,
+            status: true,
+            paymentType: true,
+            grossAmount: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+          orderBy: {
+            createdAt: "desc",
+          },
+        },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: {
+        createdAt: "desc",
+      },
     });
 
-    return NextResponse.json(data);
-  } catch (e) {
-    console.error("❌ Error fetch user history:", e);
-    return NextResponse.json([], { status: 200 });
+    // 8. Kembalikan data riwayat.
+    // Nominal dan status pembayaran berasal dari database.
+    const result = bookings.map((booking) => {
+      const totalAmount =
+        booking.totalAmount ??
+        Math.max(
+          0,
+          (booking.originalPrice ?? booking.field.price) -
+            booking.discountAmount
+        );
+
+      const paidAmount = booking.paidAmount ?? 0;
+
+      const remainingAmount = Math.max(
+        0,
+        totalAmount - paidAmount
+      );
+
+      return {
+        ...booking,
+        totalAmount,
+        paidAmount,
+        remainingAmount,
+        isPaid: remainingAmount === 0 && totalAmount > 0,
+        transactions: booking.transactions,
+      };
+    });
+
+    return NextResponse.json(result, {
+      status: 200,
+      headers: {
+        "Cache-Control": "no-store, max-age=0",
+      },
+    });
+  } catch (error) {
+    console.error(
+      "GET /api/bookings/history error:",
+      error
+    );
+
+    return NextResponse.json(
+      {
+        error: "Gagal mengambil riwayat booking.",
+      },
+      { status: 500 }
+    );
   }
 }

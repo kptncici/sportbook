@@ -1,8 +1,9 @@
+
 import NextAuth, { type NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
 import { prisma } from "@/lib/prisma";
 import { compare } from "bcryptjs";
-import { Role } from "@prisma/client";
+import type { Role } from "@prisma/client";
 
 export const authOptions: NextAuthOptions = {
   secret: process.env.NEXTAUTH_SECRET,
@@ -17,8 +18,16 @@ export const authOptions: NextAuthOptions = {
       name: "Credentials",
 
       credentials: {
-        email: { label: "Email", type: "email" },
-        password: { label: "Password", type: "password" },
+        email: {
+          label: "Email",
+          type: "email",
+          placeholder: "Masukkan email",
+        },
+        password: {
+          label: "Password",
+          type: "password",
+          placeholder: "Masukkan password",
+        },
       },
 
       async authorize(credentials) {
@@ -27,14 +36,24 @@ export const authOptions: NextAuthOptions = {
             return null;
           }
 
+          const email = credentials.email.trim().toLowerCase();
+
           const user = await prisma.user.findUnique({
-            where: { email: credentials.email },
+            where: { email },
           });
 
-          if (!user) return null;
+          if (!user) {
+            return null;
+          }
 
-          const valid = await compare(credentials.password, user.password);
-          if (!valid) return null;
+          const isValidPassword = await compare(
+            credentials.password,
+            user.password
+          );
+
+          if (!isValidPassword) {
+            return null;
+          }
 
           return {
             id: user.id,
@@ -42,8 +61,8 @@ export const authOptions: NextAuthOptions = {
             name: user.name,
             role: user.role as Role,
           };
-        } catch (err) {
-          console.error("Authorize error:", err);
+        } catch (error) {
+          console.error("Authorize error:", error);
           return null;
         }
       },
@@ -54,8 +73,9 @@ export const authOptions: NextAuthOptions = {
     async jwt({ token, user }) {
       if (user) {
         token.id = user.id;
-        token.role = (user as any).role;
+        token.role = (user as typeof user & { role: Role }).role;
       }
+
       return token;
     },
 
@@ -64,6 +84,7 @@ export const authOptions: NextAuthOptions = {
         session.user.id = token.id as string;
         session.user.role = token.role as Role;
       }
+
       return session;
     },
   },
@@ -76,4 +97,5 @@ export const authOptions: NextAuthOptions = {
 };
 
 const handler = NextAuth(authOptions);
+
 export { handler as GET, handler as POST };

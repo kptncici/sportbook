@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -14,42 +15,49 @@ export default function AdminQRScannerPage() {
     const scanner = new QrScanner(
       videoRef.current,
       async (result) => {
-        // ✅ normalize text (string only)
         const code = typeof result === "string" ? result : result.data;
 
-        if (!code) return;
-        if (code === lastScan) return; // jangan spam
+        if (!code || code === lastScan) return;
 
         setLastScan(code);
-        setMessage("✅ QR terbaca, cek booking...");
+        setMessage("QR terbaca, memeriksa booking...");
 
         try {
-          const res = await fetch(`/api/bookings/${code}/checkin`, {
-            method: "PATCH",
-          });
+          const res = await fetch(
+            `/api/bookings/${encodeURIComponent(code)}/checkin`,
+            { method: "PATCH" }
+          );
 
           if (res.ok) {
-            setMessage("✅ Check-in berhasil!");
+            setMessage("Check-in berhasil!");
           } else {
-            setMessage("❌ QR tidak valid / belum approved!");
+            setMessage("Gagal check-in. Periksa status booking.");
           }
-        } catch {
-          setMessage("⚠️ Error server");
+        } catch (error) {
+          console.error("Check-in error:", error);
+          setMessage("Terjadi kesalahan koneksi server.");
         }
       },
       { returnDetailedScanResult: true }
     );
 
-    scanner.start();
+    scanner.start().catch((error) => {
+      console.error("QR Scanner error:", error);
+      setMessage("Kamera gagal dijalankan. Periksa izin kamera.");
+    });
 
-    return () => scanner.stop();
+    return () => {
+      scanner.stop();
+      scanner.destroy();
+    };
   }, [lastScan]);
 
   return (
     <div className="p-6 space-y-4">
       <h1 className="text-2xl font-bold mb-2">Scan QR Booking</h1>
+
       <p className="text-gray-600">
-        Gunakan kamera belakang untuk scan QR booking user
+        Gunakan kamera untuk scan QR booking user.
       </p>
 
       <video

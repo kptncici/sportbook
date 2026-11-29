@@ -15,20 +15,28 @@ model User {
   role      Role      @default(USER)
   createdAt DateTime  @default(now())
   bookings  Booking[]
+  isMember  Boolean   @default(true)
 
   resetToken       String?   @unique
   resetTokenExpiry DateTime?
 }
 
 model Field {
-  id        String    @id @default(cuid())
-  name      String    @unique
-  location  String?
-  price     Int
-  image     String?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-  bookings  Booking[]
+  id       String  @id @default(cuid())
+  name     String  @unique
+  location String?
+  price    Int
+  image    String?
+
+  type            String?
+  description     String?
+  facilities      String?
+  durationMinutes Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  bookings Booking[]
 }
 
 model Booking {
@@ -42,11 +50,29 @@ model Booking {
   createdAt     DateTime      @default(now())
   checkedIn     Boolean       @default(false)
   paymentMethod PaymentMethod @default(MIDTRANS)
-  transactionId String?       @unique
 
-  field       Field        @relation(fields: [fieldId], references: [id])
-  transaction Transaction? @relation(fields: [transactionId], references: [id])
-  user        User         @relation(fields: [userId], references: [id])
+  // Relasi transaksi lama
+  transactionId String?      @unique
+  transaction   Transaction? @relation("LegacyTransaction", fields: [transactionId], references: [id])
+
+  // Rincian harga dan pembayaran booking awal
+  originalPrice  Int?
+  discountAmount Int    @default(0)
+  totalAmount    Int?
+  dpAmount       Int?
+  paidAmount     Int    @default(0)
+  paymentStatus  String @default("UNPAID")
+
+  // Relasi transaksi DP dan pelunasan
+  transactions Transaction[] @relation("BookingTransactions")
+
+  // Relasi perpanjangan durasi
+  extensions BookingExtension[]
+
+  field Field @relation(fields: [fieldId], references: [id])
+  user  User  @relation(fields: [userId], references: [id])
+
+  @@index([fieldId, date])
 }
 
 model Transaction {
@@ -59,7 +85,42 @@ model Transaction {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  booking     Booking?
+  // Relasi transaksi lama
+  legacyBooking Booking? @relation("LegacyTransaction")
+
+  // Relasi transaksi booking awal
+  bookingId String?
+  booking   Booking? @relation("BookingTransactions", fields: [bookingId], references: [id], onDelete: SetNull)
+
+  // Relasi transaksi perpanjangan
+  extensionId String?           @unique
+  extension   BookingExtension? @relation(fields: [extensionId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId])
+}
+
+model BookingExtension {
+  id        String @id @default(cuid())
+  bookingId String
+
+  oldTimeEnd        String
+  newTimeEnd        String
+  additionalMinutes Int
+  additionalAmount  Int
+
+  status        ExtensionStatus @default(PENDING_PAYMENT)
+  paymentStatus String          @default("UNPAID")
+
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  booking     Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  transaction Transaction?
+
+  @@index([bookingId])
+  @@index([status])
+  @@index([expiresAt])
 }
 
 enum Role {
@@ -77,4 +138,11 @@ enum BookingStatus {
 
 enum PaymentMethod {
   MIDTRANS
+}
+
+enum ExtensionStatus {
+  PENDING_PAYMENT
+  PAID
+  EXPIRED
+  CANCELED
 }

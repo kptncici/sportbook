@@ -1,21 +1,26 @@
+
 "use client";
 
 import { usePathname } from "next/navigation";
 import { useSession } from "next-auth/react";
 import { useState } from "react";
+import Script from "next/script";
 
 import Sidebar from "./components/Sidebar";
 import HeaderMobile from "./components/HeaderMobile";
 import DrawerSidebar from "./components/DrawerSidebar";
 import MobileNav from "./components/MobileNav";
 
-export default function DashboardLayout({ children }: { children: React.ReactNode }) {
+export default function DashboardLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
   const pathname = usePathname();
   const { data: session } = useSession();
   const [open, setOpen] = useState(false);
 
-  // ❗ FIX PALING PENTING:
-  // Jangan pakai layout user untuk halaman admin.
+  // Jangan gunakan layout user untuk halaman admin
   if (pathname.startsWith("/dashboard/admin")) {
     return <>{children}</>;
   }
@@ -23,10 +28,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   return (
     <>
       {/* MIDTRANS SNAP */}
-      <script
+      <Script
         src="https://app.sandbox.midtrans.com/snap/snap.js"
-        data-client-key={process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY}
-      ></script>
+        data-client-key={
+          process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY
+        }
+        strategy="afterInteractive"
+      />
 
       <div className="flex min-h-screen">
 
@@ -36,15 +44,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </div>
 
         {/* MOBILE DRAWER SIDEBAR */}
-        <DrawerSidebar open={open} onClose={() => setOpen(false)} />
+        <DrawerSidebar
+          open={open}
+          onClose={() => setOpen(false)}
+        />
 
         {/* MAIN */}
         <div className="flex-1 md:ml-64 pb-20 md:pb-0">
           <HeaderMobile onMenu={() => setOpen(true)} />
-          <main className="pt-20 md:pt-8">{children}</main>
+
+          <main className="pt-20 md:pt-8">
+            {children}
+          </main>
         </div>
 
-        {session?.user?.role === "USER" && <MobileNav role="USER" />}
+        {/* MOBILE NAVIGATION */}
+        {session?.user?.role === "USER" && (
+          <MobileNav role="USER" />
+        )}
+
       </div>
     </>
   );
