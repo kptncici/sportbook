@@ -26,9 +26,16 @@ export async function middleware(request: NextRequest) {
 
   // Ambil token autentikasi
   const token = await getToken({
-    req: request,
-    secret: process.env.NEXTAUTH_SECRET,
-  });
+  req: request,
+  secret: process.env.NEXTAUTH_SECRET,
+  secureCookie: process.env.NODE_ENV === "production",
+});
+
+console.log("[AUTH MIDDLEWARE]", {
+  pathname,
+  tokenExists: !!token,
+  tokenRole: token?.role ?? null,
+});
 
   // ==========================================
   // 1. HALAMAN PUBLIK
